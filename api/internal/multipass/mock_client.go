@@ -30,6 +30,8 @@ type MockClient struct {
 	lastMountTarget  string
 	lastMountOpts    MountOptions
 	lastImportPath   string
+	launchStartErr   error
+	launchExitErr    error
 }
 
 func (m *MockClient) SetListImagesErr(err error) {
@@ -93,13 +95,35 @@ func (m *MockClient) CreateInstance(opts models.CreateInstanceRequest) (*models.
 	return &inst, nil
 }
 
-func (m *MockClient) LaunchInstanceBackground(opts models.CreateInstanceRequest) error {
+func (m *MockClient) LaunchInstanceBackground(opts models.CreateInstanceRequest) (<-chan error, error) {
+	if m.launchStartErr != nil {
+		return nil, m.launchStartErr
+	}
+	if m.launchExitErr != nil {
+		done := make(chan error, 1)
+		done <- m.launchExitErr
+		return done, nil
+	}
 	inst := models.Instance{Name: opts.Name, State: "Running"}
 	m.instances = append(m.instances, inst)
-	return nil
+	return nil, nil
 }
 
-func (m *MockClient) WaitForInstance(name string, timeout time.Duration) (*models.Instance, error) {
+func (m *MockClient) WaitForInstance(name string, timeout time.Duration, launchDone <-chan error) (*models.Instance, error) {
+	if launchDone != nil {
+		select {
+		case err, ok := <-launchDone:
+			if ok && err != nil {
+				for _, inst := range m.instances {
+					if inst.Name == name {
+						return &inst, nil
+					}
+				}
+				return nil, err
+			}
+		default:
+		}
+	}
 	for _, inst := range m.instances {
 		if inst.Name == name {
 			return &inst, nil
@@ -194,6 +218,14 @@ func (m *MockClient) SetNetworks(networks []models.Network) {
 
 func (m *MockClient) SetGetInstanceErr(err error) {
 	m.getInstanceErr = err
+}
+
+func (m *MockClient) SetLaunchStartErr(err error) {
+	m.launchStartErr = err
+}
+
+func (m *MockClient) SetLaunchExitErr(err error) {
+	m.launchExitErr = err
 }
 
 func (m *MockClient) SetSuspendErr(err error) {

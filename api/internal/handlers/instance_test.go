@@ -293,6 +293,20 @@ func TestList_Success(t *testing.T) {
 	assert.Contains(t, rec.Body.String(), "vm1")
 }
 
+func TestList_Error(t *testing.T) {
+	mockClient := multipass.NewMockClient()
+	mockClient.SetAllInstancesInfoErr(errors.New("multipass info failed"))
+
+	e := setupInstanceRouter(t, mockClient)
+
+	req := httptest.NewRequest(http.MethodGet, "/instances", nil)
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	assert.Contains(t, rec.Body.String(), "multipass_error")
+}
+
 func TestList_Empty(t *testing.T) {
 	mockClient := multipass.NewMockClient()
 	mockClient.SetInstances([]models.Instance{})

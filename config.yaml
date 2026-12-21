@@ -6,7 +6,7 @@ security:
     websocket_idle_timeout_minutes: 30
 multipass:
     socket_path: \.\pipe\multipass
-    default_timeout_seconds: 300
+    default_timeout_seconds: 1800
     ssh_key_path: ""
 logging:
     level: info

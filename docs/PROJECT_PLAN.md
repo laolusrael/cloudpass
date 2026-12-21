@@ -272,9 +272,12 @@ cannot invalidate in-flight requests; the client additionally shares one
 token refresh across concurrent 403s.
 
 Server `ReadTimeout` is 10 minutes (100 MB uploads on slow links);
-`WriteTimeout` stays 30s because every slow response is a job. The UI bounds
-JSON requests at 60s and uploads at 10 minutes so stalled connections fail
-visibly instead of spinning forever.
+`WriteTimeout` stays 30s for ordinary JSON responses, while the SSE job
+stream and export downloads clear their response write deadline so long-lived
+streams and large transfers are bounded by the client/job rather than 30s.
+The UI bounds JSON requests at 60s, uploads at 10 minutes, and create-job
+polling at the configured `multipass.default_timeout_seconds` (plus a short
+grace) so stalled connections fail visibly instead of spinning forever.
 
 ### 4.7 VM Image Transfer (export/import)
 
@@ -383,7 +386,7 @@ security:
 
 multipass:
   socket_path: "/var/run/multipass/socket"
-  default_timeout_seconds: 300
+  default_timeout_seconds: 1800
 
 logging:
   level: "info"

@@ -109,25 +109,15 @@ func validateInstanceName(name string) error {
 }
 
 func (h *InstanceHandler) List(c echo.Context) error {
-	instances, err := h.client.ListInstances()
+	// One `multipass info --format json` call replaces list + N per-instance
+	// info calls, which matters on hosts polled every few seconds.
+	instances, err := h.client.GetAllInstancesInfo()
 	if err != nil {
 		logger.API.Load().Error().Err(err).Msg("failed to list instances")
 		return c.JSON(http.StatusInternalServerError, models.ErrorResponse{
 			Error:   "multipass_error",
 			Message: err.Error(),
 		})
-	}
-
-	for i := range instances {
-		instance, err := h.client.GetInstance(instances[i].Name)
-		if err != nil {
-			logger.API.Load().Warn().
-				Str("name", instances[i].Name).
-				Err(err).
-				Msg("failed to get instance details, using basic info")
-			continue
-		}
-		instances[i] = *instance
 	}
 
 	logger.API.Load().Debug().Int("count", len(instances)).Msg("listed instances")

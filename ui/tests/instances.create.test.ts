@@ -4,12 +4,14 @@ import { instances, CreateCancelledError } from '../src/lib/stores/instances';
 import { RateLimitedError } from '../src/lib/services/api';
 import type { Job } from '../src/lib/types/instance';
 
-const { mockCreateAsync, mockGetJob, mockGetInstance, mockGetInstances } = vi.hoisted(() => ({
-	mockCreateAsync: vi.fn(),
-	mockGetJob: vi.fn(),
-	mockGetInstance: vi.fn(),
-	mockGetInstances: vi.fn()
-}));
+const { mockCreateAsync, mockGetJob, mockGetInstance, mockGetInstances, mockGetConfig } =
+	vi.hoisted(() => ({
+		mockCreateAsync: vi.fn(),
+		mockGetJob: vi.fn(),
+		mockGetInstance: vi.fn(),
+		mockGetInstances: vi.fn(),
+		mockGetConfig: vi.fn()
+	}));
 
 vi.mock('$lib/services/api', async () => {
 	const actual =
@@ -20,7 +22,8 @@ vi.mock('$lib/services/api', async () => {
 			createInstanceAsync: mockCreateAsync,
 			getJob: mockGetJob,
 			getInstance: mockGetInstance,
-			getInstances: mockGetInstances
+			getInstances: mockGetInstances,
+			getConfig: mockGetConfig
 		}
 	};
 });
@@ -38,6 +41,7 @@ describe('instances createAsync', () => {
 		vi.useFakeTimers();
 		vi.clearAllMocks();
 		mockGetInstances.mockResolvedValue([]);
+		mockGetConfig.mockResolvedValue(undefined);
 	});
 
 	afterEach(() => {
@@ -136,5 +140,17 @@ describe('instances createAsync', () => {
 		const assertion = expect(done).rejects.toThrow('Server is busy');
 		await vi.advanceTimersByTimeAsync(600000);
 		await assertion;
+	});
+
+	it('uses the configured server timeout for job polling', async () => {
+		mockGetConfig.mockResolvedValue({ multipass: { default_timeout_seconds: 1 } });
+		mockCreateAsync.mockResolvedValue(pendingJob('job-timeout-1'));
+		mockGetJob.mockImplementation((id: string) => Promise.resolve(pendingJob(id)));
+
+		const done = instances.createAsync({ name: 'web-1' });
+		const assertion = expect(done).rejects.toThrow('Instance creation timed out after 31 seconds');
+		await vi.advanceTimersByTimeAsync(32000);
+		await assertion;
+		expect(mockGetJob).toHaveBeenCalled();
 	});
 });
