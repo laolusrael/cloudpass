@@ -17,7 +17,7 @@
 
 	let name = $state('');
 	let image = $state('');
-	let cpus = $state('1');
+	let cpus = $state<string | number | null>('1');
 	let memory = $state('1G');
 	let disk = $state('5G');
 	let network = $state('');
@@ -47,11 +47,14 @@
 
 	function handleSubmit(e: Event) {
 		e.preventDefault();
-		const cpusCount = Number(cpus);
+		// Svelte 5 coerces bound <input type="number"> values to number (or null
+		// when cleared), even though the initial state is a string.
+		const rawCpus = typeof cpus === 'string' ? cpus.trim() : cpus;
+		const cpusCount = rawCpus === null || rawCpus === '' ? NaN : Number(rawCpus);
 		onSubmit({
 			name,
 			image: image || undefined,
-			cpus: cpus.trim() === '' || !Number.isFinite(cpusCount) ? undefined : cpusCount,
+			cpus: Number.isFinite(cpusCount) && cpusCount > 0 ? cpusCount : undefined,
 			memory: memory || undefined,
 			disk: disk || undefined,
 			network: network || undefined

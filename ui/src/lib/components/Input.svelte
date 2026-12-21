@@ -3,7 +3,7 @@
 		label?: string;
 		type?: string;
 		placeholder?: string;
-		value?: string;
+		value?: string | number | null;
 		error?: string;
 		required?: boolean;
 		disabled?: boolean;
