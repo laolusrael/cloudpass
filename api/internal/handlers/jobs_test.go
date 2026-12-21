@@ -1,10 +1,14 @@
 package handlers
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -73,6 +77,107 @@ func waitForJobSettled(t *testing.T, storage *JobStorage, id string) *models.Job
 		return job.Status == models.JobStatusCompleted || job.Status == models.JobStatusFailed
 	}, 5*time.Second, 10*time.Millisecond)
 	return job
+}
+
+func TestCreateInstanceAsync_LaunchStartErrorFailsJob(t *testing.T) {
+	handler, storage, mock := testJobHandler(t)
+	mock.SetLaunchStartErr(fmt.Errorf("spawn multipass: executable file not found"))
+
+	_, resp := postAsyncJob(t, handler, "launch-start-fail", "key-launch-start")
+	job := waitForJobSettled(t, storage, resp.Job.ID)
+
+	assert.Equal(t, models.JobStatusFailed, job.Status)
+	assert.Contains(t, job.Error, "spawn multipass: executable file not found")
+}
+
+func TestCreateInstanceAsync_LaunchExitErrorReportsMultipassOutput(t *testing.T) {
+	handler, storage, mock := testJobHandler(t)
+	mock.SetLaunchExitErr(fmt.Errorf("multipass launch failed: launch failed: The following errors occurred:\n  qemu-img: Process operation timed out"))
+
+	_, resp := postAsyncJob(t, handler, "launch-exit-fail", "key-launch-exit")
+	job := waitForJobSettled(t, storage, resp.Job.ID)
+
+	assert.Equal(t, models.JobStatusFailed, job.Status)
+	assert.Contains(t, job.Error, "qemu-img: Process operation timed out")
+	assert.NotContains(t, job.Error, "timed out after")
+}
+
+type deadlineResponseWriter struct {
+	mu     sync.Mutex
+	header http.Header
+	body   bytes.Buffer
+	status int
+	set    bool
+	until  time.Time
+}
+
+func newDeadlineResponseWriter() *deadlineResponseWriter {
+	return &deadlineResponseWriter{header: make(http.Header)}
+}
+
+func (w *deadlineResponseWriter) Header() http.Header { return w.header }
+
+func (w *deadlineResponseWriter) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
+}
+
+func (w *deadlineResponseWriter) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return w.body.Write(p)
+}
+
+func (w *deadlineResponseWriter) Flush() {}
+
+func (w *deadlineResponseWriter) SetWriteDeadline(t time.Time) error {
+	w.mu.Lock()
+	w.set = true
+	w.until = t
+	w.mu.Unlock()
+	return nil
+}
+
+func (w *deadlineResponseWriter) deadlineCleared() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.set && w.until.IsZero()
+}
+
+func TestStream_ClearsWriteDeadline(t *testing.T) {
+	handler, _, _ := testJobHandler(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/jobs/stream", nil).WithContext(ctx)
+	w := newDeadlineResponseWriter()
+	c := echo.New().NewContext(req, w)
+
+	done := make(chan error, 1)
+	go func() { done <- handler.Stream(c) }()
+
+	require.Eventually(t, w.deadlineCleared, time.Second, 5*time.Millisecond)
+	cancel()
+	require.NoError(t, <-done)
+}
+
+func TestDownloadExport_ClearsWriteDeadline(t *testing.T) {
+	handler, storage, _ := testJobHandler(t)
+	imgPath := filepath.Join(t.TempDir(), "cloudpass-export-deadline.img")
+	require.NoError(t, os.WriteFile(imgPath, []byte("image-bytes"), 0600))
+	jobID := seedExportJob(t, storage, "test-vm", imgPath)
+
+	req := httptest.NewRequest(http.MethodGet, "/instances/test-vm/export/download?job_id="+jobID, nil)
+	w := newDeadlineResponseWriter()
+	c := echo.New().NewContext(req, w)
+	c.SetParamNames("name")
+	c.SetParamValues("test-vm")
+
+	require.NoError(t, handler.DownloadExport(c))
+	assert.True(t, w.deadlineCleared())
+	assert.Equal(t, "image-bytes", w.body.String())
 }
 
 func TestCreateInstanceAsync_SameKeyReplaysSameJob(t *testing.T) {

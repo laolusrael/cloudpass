@@ -4,11 +4,25 @@ import { api, RateLimitedError } from '$lib/services/api';
 import { generateIdempotencyKey } from '$lib/utils/id';
 
 const STORED_NOTIFICATION_KEY = 'cloudpass_pending_notifications';
-const MAX_JOB_POLL_ATTEMPTS = 180; // 180 * 2s = 6 minutes timeout
+const DEFAULT_JOB_TIMEOUT_MS = 30 * 60 * 1000;
+const JOB_TIMEOUT_GRACE_MS = 30 * 1000;
 const JOB_POLL_INTERVAL_MS = 2000;
 const MAX_POST_RETRIES = 5;
 const MAX_POLL_BACKOFFS = 10;
 const MAX_BACKOFF_WAIT_MS = 120000;
+
+async function resolveJobTimeoutMs(): Promise<number> {
+	try {
+		const config = await api.getConfig();
+		const seconds = config?.multipass?.default_timeout_seconds;
+		if (Number.isFinite(seconds) && seconds > 0) {
+			return seconds * 1000 + JOB_TIMEOUT_GRACE_MS;
+		}
+	} catch (e) {
+		console.warn('Failed to load job timeout config, using default:', e);
+	}
+	return DEFAULT_JOB_TIMEOUT_MS;
+}
 
 /** Thrown when a create is superseded or cancelled. Callers should swallow it. */
 export class CreateCancelledError extends Error {
@@ -97,7 +111,8 @@ function createInstancesStore() {
 		signal: AbortSignal,
 		onProgress?: (status: string) => void
 	): Promise<Instance> {
-		let attempts = 0;
+		const timeoutMs = await resolveJobTimeoutMs();
+		const deadline = Date.now() + timeoutMs;
 		let backoffs = 0;
 		for (;;) {
 			await abortableSleep(JOB_POLL_INTERVAL_MS, signal);
@@ -122,8 +137,6 @@ function createInstancesStore() {
 				}
 				throw e;
 			}
-			attempts++;
-
 			if (onProgress) {
 				onProgress(updatedJob.status);
 			}
@@ -155,11 +168,9 @@ function createInstancesStore() {
 				throw new Error(updatedJob.error || 'Instance creation failed');
 			}
 
-			if (attempts >= MAX_JOB_POLL_ATTEMPTS) {
+			if (Date.now() >= deadline) {
 				throw new Error(
-					'Instance creation timed out after ' +
-						(MAX_JOB_POLL_ATTEMPTS * JOB_POLL_INTERVAL_MS) / 1000 +
-						' seconds'
+					'Instance creation timed out after ' + Math.round(timeoutMs / 1000) + ' seconds'
 				);
 			}
 		}

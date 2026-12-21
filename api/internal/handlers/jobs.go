@@ -109,12 +109,23 @@ func (h *JobHandler) List(c echo.Context) error {
 	return c.JSON(http.StatusOK, models.JobListResponse{Jobs: jobs})
 }
 
+// clearWriteDeadline lifts the server-level WriteTimeout for responses whose
+// duration is bounded by the client or a background job rather than a fixed
+// per-request budget (SSE streams and large export downloads).
+func clearWriteDeadline(c echo.Context) {
+	rc := http.NewResponseController(c.Response())
+	if err := rc.SetWriteDeadline(time.Time{}); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		logger.API.Load().Debug().Err(err).Msg("failed to clear response write deadline")
+	}
+}
+
 func (h *JobHandler) Stream(c echo.Context) error {
 	c.Response().Header().Set("Content-Type", "text/event-stream")
 	c.Response().Header().Set("Cache-Control", "no-cache")
 	c.Response().Header().Set("Connection", "keep-alive")
 	c.Response().Header().Set("Access-Control-Allow-Origin", "*")
 	c.Response().Header().Set("X-Accel-Buffering", "no")
+	clearWriteDeadline(c)
 
 	flusher, ok := c.Response().Writer.(interface{ Flush() })
 	if !ok {
@@ -1022,6 +1033,7 @@ func (h *JobHandler) DownloadExport(c echo.Context) error {
 	}
 
 	c.Response().Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename=%q`, filename))
+	clearWriteDeadline(c)
 	http.ServeContent(c.Response(), c.Request(), filename, info.ModTime(), f)
 
 	// Close before removing: Windows refuses to delete open files.
@@ -1074,7 +1086,8 @@ func (h *JobHandler) runInstanceCreation(jobID string, req models.CreateInstance
 		Image:     req.Image,
 	}
 
-	if err := h.mpClient.LaunchInstanceBackground(opts); err != nil {
+	launchDone, err := h.mpClient.LaunchInstanceBackground(opts)
+	if err != nil {
 		job, _ := h.storage.Get(jobID)
 		if job != nil {
 			job.Status = models.JobStatusFailed
@@ -1089,7 +1102,7 @@ func (h *JobHandler) runInstanceCreation(jobID string, req models.CreateInstance
 		return
 	}
 
-	instance, err := h.mpClient.WaitForInstance(instanceName, h.timeout)
+	instance, err := h.mpClient.WaitForInstance(instanceName, h.timeout, launchDone)
 
 	job, _ = h.storage.Get(jobID)
 

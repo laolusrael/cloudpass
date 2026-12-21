@@ -1,6 +1,7 @@
 package multipass
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"cloudpass/internal/logger"
@@ -26,8 +28,8 @@ type Client interface {
 	GetInstanceResources(name string) (*models.InstanceResources, error)
 	GetInstanceIP(name string) (string, error)
 	CreateInstance(opts models.CreateInstanceRequest) (*models.Instance, error)
-	LaunchInstanceBackground(opts models.CreateInstanceRequest) error
-	WaitForInstance(name string, timeout time.Duration) (*models.Instance, error)
+	LaunchInstanceBackground(opts models.CreateInstanceRequest) (<-chan error, error)
+	WaitForInstance(name string, timeout time.Duration, launchDone <-chan error) (*models.Instance, error)
 	StartInstance(name string) error
 	StopInstance(name string) error
 	RestartInstance(name string) error
@@ -54,13 +56,23 @@ type Client interface {
 	SetTimeout(timeoutSec int)
 }
 
+type resourceCacheEntry struct {
+	resources *models.InstanceResources
+	expires   time.Time
+}
+
+const resourceCacheTTL = 5 * time.Minute
+
 type multipassClient struct {
-	timeout time.Duration
+	timeout       time.Duration
+	resourceMu    sync.Mutex
+	resourceCache map[string]resourceCacheEntry
 }
 
 func NewClient(timeoutSec int) Client {
 	return &multipassClient{
-		timeout: time.Duration(timeoutSec) * time.Second,
+		timeout:       time.Duration(timeoutSec) * time.Second,
+		resourceCache: make(map[string]resourceCacheEntry),
 	}
 }
 
@@ -280,6 +292,15 @@ func (c *multipassClient) parseInstanceInfo(name string, instanceData json.RawMe
 }
 
 func (c *multipassClient) GetInstanceResources(name string) (*models.InstanceResources, error) {
+	c.resourceMu.Lock()
+	if entry, ok := c.resourceCache[name]; ok && time.Now().Before(entry.expires) {
+		resources := *entry.resources
+		c.resourceMu.Unlock()
+		logger.Multipass.Load().Debug().Str("name", name).Msg("using cached instance resources")
+		return &resources, nil
+	}
+	c.resourceMu.Unlock()
+
 	ctx, cancel := context.WithTimeout(context.Background(), c.timeout)
 	defer cancel()
 
@@ -325,7 +346,32 @@ func (c *multipassClient) GetInstanceResources(name string) (*models.InstanceRes
 		Str("disk", resources.Disk).
 		Msg("got instance resources config")
 
+	if lastErr == nil {
+		cached := *resources
+		c.resourceMu.Lock()
+		if c.resourceCache == nil {
+			c.resourceCache = make(map[string]resourceCacheEntry)
+		}
+		c.resourceCache[name] = resourceCacheEntry{
+			resources: &cached,
+			expires:   time.Now().Add(resourceCacheTTL),
+		}
+		c.resourceMu.Unlock()
+	}
+
 	return resources, lastErr
+}
+
+func (c *multipassClient) invalidateInstanceResources(name string) {
+	c.resourceMu.Lock()
+	delete(c.resourceCache, name)
+	c.resourceMu.Unlock()
+}
+
+func (c *multipassClient) clearInstanceResourcesCache() {
+	c.resourceMu.Lock()
+	c.resourceCache = make(map[string]resourceCacheEntry)
+	c.resourceMu.Unlock()
 }
 
 func (c *multipassClient) GetInstanceIP(name string) (string, error) {
@@ -413,7 +459,7 @@ func (c *multipassClient) CreateInstance(opts models.CreateInstanceRequest) (*mo
 	return instance, nil
 }
 
-func (c *multipassClient) LaunchInstanceBackground(opts models.CreateInstanceRequest) error {
+func (c *multipassClient) LaunchInstanceBackground(opts models.CreateInstanceRequest) (<-chan error, error) {
 	args := []string{"launch"}
 
 	if opts.Image != "" {
@@ -448,50 +494,163 @@ func (c *multipassClient) LaunchInstanceBackground(opts models.CreateInstanceReq
 	}
 
 	cmd := exec.Command("multipass", args...)
+	cmd.WaitDelay = 2 * time.Second
+	// Capture both streams so a failed launch can report multipass's real
+	// error instead of the launch itself being silently discarded.
+	var output bytes.Buffer
+	cmd.Stdout = &output
+	cmd.Stderr = &output
 	if err := cmd.Start(); err != nil {
 		logger.Multipass.Load().Error().Err(err).Str("name", opts.Name).Msg("failed to start multipass launch")
-		return fmt.Errorf("failed to start instance creation: %w", err)
+		return nil, fmt.Errorf("failed to start instance creation: %w", err)
 	}
 
 	logger.Multipass.Load().Info().Str("name", opts.Name).Msg("instance launch started in background")
-	return nil
+
+	done := make(chan error, 1)
+	go func() {
+		waitErr := cmd.Wait()
+		if waitErr != nil {
+			msg := strings.TrimSpace(output.String())
+			if msg != "" {
+				waitErr = fmt.Errorf("multipass launch failed: %s (%w)", msg, waitErr)
+			} else {
+				waitErr = fmt.Errorf("multipass launch failed: %w", waitErr)
+			}
+			logger.Multipass.Load().Error().Err(waitErr).Str("name", opts.Name).Msg("multipass launch exited with error")
+		} else {
+			logger.Multipass.Load().Info().Str("name", opts.Name).Msg("multipass launch command completed")
+		}
+		done <- waitErr
+	}()
+
+	return done, nil
 }
 
-func (c *multipassClient) WaitForInstance(name string, timeout time.Duration) (*models.Instance, error) {
+func instanceIsReady(instance *models.Instance) bool {
+	return instance != nil && instance.State == "Running" && len(instance.IPv4) > 0
+}
+
+func (c *multipassClient) WaitForInstance(name string, timeout time.Duration, launchDone <-chan error) (*models.Instance, error) {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 
-	timeoutChan := time.After(timeout)
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
 
 	logger.Multipass.Load().Info().Str("name", name).Msg("waiting for instance to be created")
 
+	type pollResult struct {
+		instance *models.Instance
+		found    bool
+		state    string
+		err      error
+	}
+
+	poll := func() pollResult {
+		instances, err := c.ListInstances()
+		if err != nil {
+			logger.Multipass.Load().Warn().Err(err).Str("name", name).Msg("failed to list instances, retrying")
+			return pollResult{err: err}
+		}
+
+		found := false
+		state := ""
+		for _, inst := range instances {
+			if inst.Name == name {
+				found = true
+				state = inst.State
+				break
+			}
+		}
+		if !found {
+			logger.Multipass.Load().Debug().Str("name", name).Msg("instance not yet created, waiting...")
+			return pollResult{}
+		}
+		if state != "Running" {
+			logger.Multipass.Load().Debug().Str("name", name).Str("state", state).Msg("instance exists but is not running yet, waiting...")
+			return pollResult{found: true, state: state}
+		}
+
+		instance, err := c.GetInstance(name)
+		if err != nil {
+			logger.Multipass.Load().Warn().Err(err).Str("name", name).Msg("failed to get instance details, retrying")
+			return pollResult{found: true, state: state, err: err}
+		}
+		if len(instance.IPv4) == 0 {
+			logger.Multipass.Load().Debug().Str("name", name).Str("state", instance.State).Msg("instance is running but has no IPv4 address yet, waiting...")
+			return pollResult{found: true, state: instance.State}
+		}
+		if !instanceIsReady(instance) {
+			logger.Multipass.Load().Debug().Str("name", name).Str("state", instance.State).Msg("instance is not ready yet, waiting...")
+			return pollResult{found: true, state: instance.State}
+		}
+
+		logger.Multipass.Load().Info().Str("name", name).Str("state", instance.State).Msg("instance ready")
+		return pollResult{instance: instance, found: true, state: instance.State}
+	}
+
+	var launchErr error
 	for {
 		select {
-		case <-timeoutChan:
+		case <-deadline.C:
+			result := poll()
+			if result.instance != nil {
+				return result.instance, nil
+			}
 			logger.Multipass.Load().Error().Str("name", name).Msg("instance creation timed out")
-			return nil, fmt.Errorf("instance creation timed out after %v", timeout)
-		case <-ticker.C:
-			instances, err := c.ListInstances()
-			if err != nil {
-				logger.Multipass.Load().Warn().Err(err).Str("name", name).Msg("failed to list instances, retrying")
+
+			if result.err != nil {
+				if launchErr != nil {
+					return nil, fmt.Errorf("instance creation timed out after %v (could not verify instance state: %v): %w", timeout, result.err, launchErr)
+				}
+				return nil, fmt.Errorf("instance creation timed out after %v (could not verify instance state: %v)", timeout, result.err)
+			}
+			if result.found {
+				if launchErr != nil {
+					return nil, fmt.Errorf("instance %q exists but did not become Running with an IPv4 address within %v (state: %s): %w", name, timeout, result.state, launchErr)
+				}
+				return nil, fmt.Errorf("instance %q exists but did not become Running with an IPv4 address within %v (state: %s)", name, timeout, result.state)
+			}
+			if launchErr != nil {
+				return nil, launchErr
+			}
+			return nil, fmt.Errorf("instance creation timed out after %v: instance %q was not created", timeout, name)
+
+		case waitErr, ok := <-launchDone:
+			if !ok {
+				launchDone = nil
 				continue
 			}
-
-			for _, inst := range instances {
-				if inst.Name == name {
-					logger.Multipass.Load().Info().Str("name", name).Str("state", inst.State).Msg("instance found")
-
-					instance, err := c.GetInstance(name)
-					if err != nil {
-						return nil, fmt.Errorf("failed to get instance details: %w", err)
-					}
-
-					logger.Multipass.Load().Info().Str("name", name).Str("state", instance.State).Msg("instance ready")
-					return instance, nil
+			launchDone = nil
+			if waitErr != nil {
+				launchErr = waitErr
+				logger.Multipass.Load().Error().Err(waitErr).Str("name", name).Msg("multipass launch exited with error")
+				result := poll()
+				if result.instance != nil {
+					return result.instance, nil
 				}
+				// A failed launch whose name is absent, or already in a
+				// non-booting state, will not become ready later; surface the
+				// multipass error instead of waiting out the full timeout.
+				if result.err == nil &&
+					(!result.found || (result.state != "Starting" && result.state != "Running")) {
+					return nil, launchErr
+				}
+				logger.Multipass.Load().Warn().Str("name", name).Str("state", result.state).Msg("multipass launch exited with error but instance exists or state could not be confirmed; continuing to wait")
+				continue
+			}
+			logger.Multipass.Load().Info().Str("name", name).Msg("multipass launch command exited successfully")
+			result := poll()
+			if result.instance != nil {
+				return result.instance, nil
 			}
 
-			logger.Multipass.Load().Debug().Str("name", name).Msg("instance not yet created, waiting...")
+		case <-ticker.C:
+			result := poll()
+			if result.instance != nil {
+				return result.instance, nil
+			}
 		}
 	}
 }
@@ -556,6 +715,7 @@ func (c *multipassClient) DeleteInstance(name string) error {
 		return fmt.Errorf("failed to delete instance: %w", err)
 	}
 
+	c.invalidateInstanceResources(name)
 	logger.Multipass.Load().Info().Str("name", name).Msg("instance deleted")
 	return nil
 }
@@ -975,6 +1135,7 @@ func (c *multipassClient) PurgeDeleted() error {
 		return fmt.Errorf("failed to purge: %w", err)
 	}
 
+	c.clearInstanceResourcesCache()
 	logger.Multipass.Load().Info().Msg("purged deleted instances")
 	return nil
 }
@@ -1414,6 +1575,7 @@ func (c *multipassClient) SetInstanceResources(name string, cpus int, memory str
 		}
 	}
 
+	c.invalidateInstanceResources(name)
 	logger.Multipass.Load().Info().Str("name", name).Msg("instance resources updated")
 	return nil
 }

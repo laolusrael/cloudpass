@@ -14,6 +14,38 @@ function createJobsStore() {
 	const loading = writable(false);
 	let pollInterval: ReturnType<typeof setInterval> | null = null;
 	let eventSource: EventSource | null = null;
+	// Track jobs observed while active so terminal transitions can be
+	// announced even when the stream is down and polling takes over.
+	let pollInitialized = false;
+	const activeJobIds = new Set<string>();
+	const handledTerminalIds = new Set<string>();
+
+	function resetTracking() {
+		pollInitialized = false;
+		activeJobIds.clear();
+		handledTerminalIds.clear();
+	}
+
+	function notifyTerminal(job: Job) {
+		// Global toasts cover instance provisioning (create/import), which
+		// has no originating page poller. Mounts, snapshots, and exports
+		// are polled by their own pages.
+		if (job.type !== 'create_instance' && job.type !== 'import') return;
+		notifications.show(
+			job.status === 'completed'
+				? `Instance "${job.instance_name}" is ready`
+				: `Instance "${job.instance_name}" failed: ${job.error || 'Unknown error'}`,
+			job.status === 'completed' ? 'success' : 'error'
+		);
+	}
+
+	function recordTerminal(job: Job, notify: boolean): boolean {
+		if (handledTerminalIds.has(job.id)) return false;
+		handledTerminalIds.add(job.id);
+		activeJobIds.delete(job.id);
+		if (notify) notifyTerminal(job);
+		return true;
+	}
 
 	async function checkAndRefresh() {
 		try {
@@ -21,12 +53,40 @@ function createJobsStore() {
 			const activeJobs = allJobs.filter(
 				(job) => job.status === 'pending' || job.status === 'running'
 			);
-
-			const completedJobs = allJobs.filter(
+			const terminalJobs = allJobs.filter(
 				(job) => job.status === 'completed' || job.status === 'failed'
 			);
 
-			if (completedJobs.length > 0) {
+			for (const job of activeJobs) {
+				activeJobIds.add(job.id);
+			}
+
+			let shouldRefresh = false;
+			for (const job of terminalJobs) {
+				if (handledTerminalIds.has(job.id)) {
+					activeJobIds.delete(job.id);
+					continue;
+				}
+				const wasActive = activeJobIds.has(job.id);
+				if (!pollInitialized) {
+					// First poll establishes a baseline: historical terminal
+					// jobs must not replay toasts, but a job observed active
+					// over SSE and finished since then still deserves one.
+					if (wasActive) {
+						recordTerminal(job, true);
+						shouldRefresh = true;
+					} else {
+						handledTerminalIds.add(job.id);
+						activeJobIds.delete(job.id);
+					}
+					continue;
+				}
+				recordTerminal(job, true);
+				shouldRefresh = true;
+			}
+			pollInitialized = true;
+
+			if (shouldRefresh) {
 				await instances.refresh();
 			}
 
@@ -63,6 +123,7 @@ function createJobsStore() {
 
 		startSSE() {
 			this.stopPolling();
+			resetTracking();
 
 			if (typeof window === 'undefined') return;
 
@@ -80,22 +141,12 @@ function createJobsStore() {
 					try {
 						const data: JobEvent = JSON.parse(event.data);
 						if (data.job) {
-							// Global toasts cover instance provisioning (create/import),
-							// which has no originating page poller. Mounts, snapshots,
-							// and exports are polled by their own pages.
-							const notifies = data.job.type === 'create_instance' || data.job.type === 'import';
 							if (data.job.status === 'completed' || data.job.status === 'failed') {
+								recordTerminal(data.job, true);
 								update((jobs) => jobs.filter((j) => j.id !== data.job.id));
 								await instances.refresh();
-								if (notifies) {
-									notifications.show(
-										data.job.status === 'completed'
-											? `Instance "${data.job.instance_name}" is ready`
-											: `Instance "${data.job.instance_name}" failed: ${data.job.error || 'Unknown error'}`,
-										data.job.status === 'completed' ? 'success' : 'error'
-									);
-								}
 							} else if (data.job.status === 'running' || data.job.status === 'pending') {
+								activeJobIds.add(data.job.id);
 								update((jobs) => {
 									const existing = jobs.find((j) => j.id === data.job.id);
 									if (existing) {

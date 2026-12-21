@@ -190,7 +190,7 @@ security:
 
 multipass:
   socket_path: "/var/run/multipass/socket"
-  default_timeout_seconds: 300
+  default_timeout_seconds: 1800
 
 logging:
   level: "info"
